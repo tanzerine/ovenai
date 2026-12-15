@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import { notFound, permanentRedirect } from 'next/navigation'
+import { unstable_cache } from 'next/cache'
 import { marked } from 'marked'
 import Link from 'next/link'
 
@@ -50,20 +51,40 @@ type Fetched = { article: Article } | { movedTo: string } | null
  * duplicate merged into the post that was kept) comes back as a 404 that names
  * the kept post in `moved_to`; this page 301s there so the old URL's links and
  * search history follow it.
+ *
+ * Cached with unstable_cache rather than fetch's own data cache. Next 14 only
+ * writes a fetch response to the data cache when its status is 200, so once an
+ * article had been cached, the 404 grove answers after the post is retired or
+ * taken down never replaced it: the page kept serving the old article forever
+ * and the 301 never fired. unstable_cache stores whatever this returns (the
+ * article, the move, or "not found") and refreshes it every 5 minutes.
+ *
+ * A network error or a 5xx throws instead of returning, so a grove outage is
+ * never cached: a stale entry keeps being served while the refresh fails, and
+ * a cold miss falls through to fetchArticle's catch.
  */
-async function fetchArticle(slug: string): Promise<Fetched> {
-  try {
+const loadArticle = unstable_cache(
+  async (slug: string): Promise<Fetched> => {
     const r = await fetch(
       `${GROVE_BASE}/api/embed/host/${SELF_HOST}/article/${encodeURIComponent(slug)}`,
-      { next: { revalidate: 300 } }
+      { cache: 'no-store' }
     )
-    if (!r.ok) {
+    if (r.status === 404) {
       const j = await r.json().catch(() => null)
       const moved = typeof j?.moved_to === 'string' ? j.moved_to : ''
       return /^[a-z0-9][a-z0-9-]*$/i.test(moved) && moved !== slug ? { movedTo: moved } : null
     }
+    if (!r.ok) throw new Error(`grove article ${slug}: HTTP ${r.status}`)
     const j = await r.json()
     return j.article ? { article: j.article } : null
+  },
+  ['grove-article-v2'],
+  { revalidate: 300 }
+)
+
+async function fetchArticle(slug: string): Promise<Fetched> {
+  try {
+    return await loadArticle(slug)
   } catch {
     return null
   }
