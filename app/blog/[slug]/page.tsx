@@ -1,5 +1,5 @@
 import type { Metadata } from 'next'
-import { notFound } from 'next/navigation'
+import { notFound, permanentRedirect } from 'next/navigation'
 import { marked } from 'marked'
 import Link from 'next/link'
 
@@ -43,23 +43,36 @@ type Article = {
   domain_id: string
 }
 
-async function fetchArticle(slug: string): Promise<Article | null> {
+type Fetched = { article: Article } | { movedTo: string } | null
+
+/**
+ * One article from grove. A post grove has retired into another one (a
+ * duplicate merged into the post that was kept) comes back as a 404 that names
+ * the kept post in `moved_to`; this page 301s there so the old URL's links and
+ * search history follow it.
+ */
+async function fetchArticle(slug: string): Promise<Fetched> {
   try {
     const r = await fetch(
       `${GROVE_BASE}/api/embed/host/${SELF_HOST}/article/${encodeURIComponent(slug)}`,
       { next: { revalidate: 300 } }
     )
-    if (!r.ok) return null
+    if (!r.ok) {
+      const j = await r.json().catch(() => null)
+      const moved = typeof j?.moved_to === 'string' ? j.moved_to : ''
+      return /^[a-z0-9][a-z0-9-]*$/i.test(moved) && moved !== slug ? { movedTo: moved } : null
+    }
     const j = await r.json()
-    return j.article
+    return j.article ? { article: j.article } : null
   } catch {
     return null
   }
 }
 
 export async function generateMetadata({ params }: { params: { slug: string } }): Promise<Metadata> {
-  const article = await fetchArticle(params.slug)
-  if (!article) return {}
+  const fetched = await fetchArticle(params.slug)
+  if (!fetched || !('article' in fetched)) return {}
+  const { article } = fetched
   // blog.oveners.com is the canonical home of every article — grove serves it
   // there with the full SEO stack (Article JSON-LD, internal links, sitemap,
   // robots, llms.txt). This page stays up for site visitors but defers its
@@ -110,8 +123,10 @@ async function fetchArticleCss(): Promise<string> {
 }
 
 export default async function BlogArticle({ params }: { params: { slug: string } }) {
-  const [article, articleCss] = await Promise.all([fetchArticle(params.slug), fetchArticleCss()])
-  if (!article) notFound()
+  const [fetched, articleCss] = await Promise.all([fetchArticle(params.slug), fetchArticleCss()])
+  if (fetched && 'movedTo' in fetched) permanentRedirect(`/blog/${fetched.movedTo}`)
+  if (!fetched) notFound()
+  const { article } = fetched
 
   // Prefer grove's rendered two-column HTML. The markdown fallback only runs if
   // a cached response predates the `html` field — it's wrapped in the same
